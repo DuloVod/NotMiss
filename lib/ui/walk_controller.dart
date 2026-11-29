@@ -36,6 +36,7 @@ import '../services/now_playing_service.dart';
 import '../services/visited_store.dart';
 import '../services/live_activity_service.dart';
 import '../services/navigation_service.dart';
+import '../services/place_photo_service.dart';
 import '../services/place_context_service.dart';
 import 'guide_status.dart';
 import 'poi_kind.dart';
@@ -66,6 +67,7 @@ class WalkController extends ChangeNotifier {
   final LiveActivityService _liveActivity;
   final SettingsStore _settings;
   final NavigationService _navigation;
+  final PlacePhotoService _photos;
 
   /// Anonymous usage statistics (inactive without a key or when the user switched them off).
   final AnalyticsService analytics;
@@ -143,8 +145,10 @@ class WalkController extends ChangeNotifier {
     ReportService? reportService,
     AnalyticsService? analytics,
     NavigationService? navigation,
+    PlacePhotoService? photoService,
   })  : _settings = settingsStore ?? SettingsStore(),
         _navigation = navigation ?? NavigationService(),
+        _photos = photoService ?? PlacePhotoService(),
         analytics = analytics ?? AnalyticsService(),
         _reports = reportService ?? ReportService(),
         _liveActivity = liveActivity ?? LiveActivityService(),
@@ -342,6 +346,52 @@ class WalkController extends ChangeNotifier {
 
   /// Walked past, narration not heard.
   List<VisitedPlace> get passedOnlyPlaces => _visitedStore.passedOnlyPlaces;
+
+  /// The photo already found for a place (shown at once while a better one is looked up).
+  PlacePhoto? photoOf(String poiId) => _photos.cached(poiId);
+
+  /// A real photo of [poi] from open sources (Wikimedia Commons), or null when there is none.
+  /// Asking again is cheap: the same question returns the same answer, and a new one is looked
+  /// up only when research has found more about the place (an article, a Wikidata entry).
+  Future<PlacePhoto?> findPhoto(Poi poi) {
+    final enriched = getEnrichedPoi(poi.id);
+    final tags = <String, String>{...?poi.osmTags, ...?enriched?.osmTags};
+    final sources = enriched?.sources ?? const <ResearchSource>[];
+    final names = <String>{
+      PlaceNames.transliterate(poi.name),
+      if (tags['name:en'] != null) tags['name:en']!,
+      if (tags['name:uk'] != null) tags['name:uk']!,
+    }..remove(poi.name);
+    return _photos.find(PhotoQuery(
+      id: poi.id,
+      name: poi.name,
+      altNames: names.toList(),
+      lat: poi.latitude,
+      lng: poi.longitude,
+      tags: tags,
+      wikidataIds: [
+        if (tags['wikidata'] != null) tags['wikidata']!,
+        if (poi.wikidataId != null) poi.wikidataId!,
+        if (enriched?.wikidataId != null) enriched!.wikidataId!,
+        for (final s in sources)
+          if (s.type == 'wikidata') s.url,
+      ],
+      wikipediaRefs: [
+        for (final s in sources)
+          if (s.type == 'wikipedia') s.url,
+        for (final k in const ['wikipedia', 'wikipedia:uk', 'wikipedia:en'])
+          if (tags[k] != null)
+            k == 'wikipedia:en' ? 'en:${tags[k]}' : (k == 'wikipedia:uk' ? 'uk:${tags[k]}' : tags[k]!),
+      ],
+      researchDone: enriched?.isResearchComplete ?? false,
+      lang: L.lang.code,
+    ));
+  }
+
+  /// Places heard to the end during the current (or just finished) walk, most recent first.
+  /// Shown on the "walk finished" screen.
+  List<VisitedPlace> get walkListenedPlaces =>
+      _visitedStore.listenedPlaces.where((p) => _walkListened.contains(p.id)).toList();
 
   void _markPassed(Poi poi) {
     _walkPassed.add(poi.id);
