@@ -1,7 +1,7 @@
 name: notmiss
 description: AI Voice Guide for Walking Tours
 publish_to: none
-version: 1.1.7+22
+version: 1.1.8+23
 
 environment:
   sdk: ">=3.3.0 <4.0.0"

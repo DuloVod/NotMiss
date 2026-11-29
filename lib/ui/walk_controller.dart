@@ -93,6 +93,11 @@ class WalkController extends ChangeNotifier {
   
   Timer? _uiTimer;
   Timer? _osmRetryTimer;
+  StreamSubscription<PlacesUpdate>? _betterPlacesSub;
+
+  /// Which source each found place came from (0 = OpenStreetMap's Overpass, higher = a fallback;
+  /// see [PlacesUpdate.tier]). Places of the destination itself are not in here and always stay.
+  final Map<String, int> _placeTier = {};
 
   /// Pause before re-trying a failed POI search (public so tests can shorten it).
   Duration osmRetryDelay = const Duration(seconds: 6);
@@ -171,6 +176,7 @@ class WalkController extends ChangeNotifier {
       notifyListeners();
     };
     _researchService.init();
+    _betterPlacesSub = _overpassService.upgrades.listen(_onBetterPlaces);
     _playerStateSub = _audioService.playerStateStream.listen((_) {
       _syncNowPlaying();
       _syncAndroidNotification();
@@ -1008,6 +1014,7 @@ class WalkController extends ChangeNotifier {
     _activePoi = null;
 
     _allPois = [];
+    _placeTier.clear();
     _statusMessage = L.t('Завантаження точок інтересу…', 'Loading points of interest…');
     notifyListeners();
 
@@ -1037,6 +1044,8 @@ class WalkController extends ChangeNotifier {
     _uiTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       // Heartbeat: the indicator turns "stale" if it is not refreshed for two minutes.
       if (_status == WalkStatus.walking && ++ticks % 45 == 0) _refreshLiveActivity(force: true);
+      // Standing still brings no GPS fixes: a better source of places is still looked for.
+      if (_status == WalkStatus.walking && ticks % 15 == 0) _lookForBetterPlaces();
       if (_status == WalkStatus.walking && backgroundActivity.isNotEmpty) {
         notifyListeners();
       }
@@ -1064,6 +1073,75 @@ class WalkController extends ChangeNotifier {
     if (d > 40) return false;
     final x = a.name.trim().toLowerCase(), y = b.name.trim().toLowerCase();
     return x.isNotEmpty && y.isNotEmpty && (x.contains(y) || y.contains(x));
+  }
+
+  /// Adds a list of found places to the walk and returns the ones that are new.
+  ///
+  /// Where [info] says the list comes from a better source than places already on the map, it
+  /// takes their place within the radius it covers ("OpenStreetMap first"): the fallback's places
+  /// there go, the better ones come. A place in use stays — playing, heard on this walk, waiting to
+  /// play or the navigation goal — and its twin from the better source is not added.
+  List<Poi> _applyPlaces(List<Poi> pois, PlacesUpdate? info) {
+    final tier = info?.tier ?? 0;
+    if (info != null) {
+      final before = _allPois.length;
+      _allPois.removeWhere((p) {
+        final t = _placeTier[p.id];
+        if (t == null || t <= tier || _inUse(p)) return false;
+        return Geolocator.distanceBetween(info.lat, info.lng, p.latitude, p.longitude) <= info.radiusM;
+      });
+      final removed = before - _allPois.length;
+      if (removed > 0) debugPrint('[WalkController] $removed places from a lower source replaced');
+    }
+    final existingIds = _allPois.map((p) => p.id).toSet();
+    final added = <Poi>[];
+    for (final p in pois) {
+      if (existingIds.contains(p.id)) continue;
+      // The same place can come from two sources (OpenStreetMap and Wikipedia): keep one.
+      if (_allPois.any((e) => samePlace(e, p))) continue;
+      // The exact same object mapped twice (identical name within 15 m).
+      final name = p.name.trim().toLowerCase();
+      if (added.any((d) =>
+          d.name.trim().toLowerCase() == name &&
+          Geolocator.distanceBetween(d.latitude, d.longitude, p.latitude, p.longitude) < 15)) {
+        continue;
+      }
+      added.add(p);
+    }
+    _allPois.addAll(added);
+    for (final p in added) {
+      _placeTier[p.id] = tier;
+    }
+    return added;
+  }
+
+  bool _inUse(Poi p) =>
+      p.id == _activePoi?.id ||
+      p.id == _navTarget?.id ||
+      _pendingPoiIds.contains(p.id) ||
+      _poiEngine.triggeredPoiIds.contains(p.id);
+
+  /// A better source answered after a lower one's places were shown: the map follows it.
+  void _onBetterPlaces(PlacesUpdate update) {
+    if (_disposed || _status != WalkStatus.walking) return;
+    final added = _applyPlaces(update.pois, update);
+    _osmLoaded = true;
+    _osmFailures = 0;
+    final fix = _currentPosition ?? _locationService.lastPosition;
+    if (fix != null && added.isNotEmpty) {
+      _researchService.processDiscoveredPois(added, queueIf: (p) =>
+          Geolocator.distanceBetween(fix.latitude, fix.longitude, p.latitude, p.longitude) <= researchAheadM);
+    }
+    analytics.track('places_upgraded', {'source': _overpassService.currentSource, 'total': _allPois.length});
+    debugPrint('[WalkController] Places from ${_overpassService.currentSource}: ${_allPois.length} in all');
+    notifyListeners();
+  }
+
+  /// Asks for better places when they are due (see [OverpassService.shouldReload]).
+  void _lookForBetterPlaces() {
+    final pos = _currentPosition ?? _locationService.lastPosition;
+    if (pos == null || _isOsmLoading || !_osmLoaded) return;
+    if (_overpassService.shouldReload(pos.latitude, pos.longitude)) _loadOsmPoisAsync();
   }
 
   /// Load OSM POIs in the background, without blocking the walk start.
@@ -1095,25 +1173,7 @@ class WalkController extends ChangeNotifier {
       // міг виконатися stopWalk(), тому перевіряємо тут, а не раніше.
       if (_status != WalkStatus.walking) return;
 
-      // Merge: add OSM POIs that don't duplicate existing ones
-      final existingIds = _allPois.map((p) => p.id).toSet();
-      // The same place can come from OpenStreetMap and from Wikipedia: keep one.
-      final newPois = osmPois
-          .where((p) => !existingIds.contains(p.id) && !_allPois.any((e) => samePlace(e, p)))
-          .toList();
-
-      final deduped = <Poi>[];
-      for (final osmPoi in newPois) {
-        // Prevent duplicate entries for the exact same object from OSM (identical name within 15m)
-        final isExactDuplicate = deduped.any((d) =>
-            d.name.trim().toLowerCase() == osmPoi.name.trim().toLowerCase() &&
-            Geolocator.distanceBetween(d.latitude, d.longitude, osmPoi.latitude, osmPoi.longitude) < 15);
-        if (!isExactDuplicate) {
-          deduped.add(osmPoi);
-        }
-      }
-
-      _allPois.addAll(deduped);
+      final deduped = _applyPlaces(osmPois, _overpassService.lastUpdate);
       _osmLoaded = true;
       _osmFailures = 0;
       _waitingForGps = false;
@@ -1139,7 +1199,8 @@ class WalkController extends ChangeNotifier {
       // Once per walk, then only when something new was found (the search repeats on every fix).
       if (deduped.isNotEmpty || !_placesReported) {
         _placesReported = true;
-        analytics.track('places_loaded', {'total': _allPois.length, 'from_osm': deduped.length});
+        analytics.track('places_loaded',
+            {'total': _allPois.length, 'from_osm': deduped.length, 'source': _overpassService.currentSource});
       }
       debugPrint('[WalkController] Loaded POIs: ${_allPois.length} total (${deduped.length} new from OSM)');
     } catch (e) {
@@ -1767,6 +1828,7 @@ class WalkController extends ChangeNotifier {
     analytics.dispose();
     _uiTimer?.cancel();
     _osmRetryTimer?.cancel();
+    _betterPlacesSub?.cancel();
     _playerStateSub?.cancel();
     _positionSub?.cancel();
     unawaited(_nowPlaying.clear());

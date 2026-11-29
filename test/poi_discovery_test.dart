@@ -173,7 +173,7 @@ void main() {
       final hits = <String>[];
       final client = MockClient((req) async {
         hits.add(req.url.host);
-        if (req.url.host == 'overpass.openstreetmap.fr') {
+        if (req.url.host == 'overpass-api.de') {
           return Completer<http.Response>().future; // hangs forever
         }
         if (req.url.host == 'z.overpass-api.de') return http.Response(_overpassJson(), 200, headers: _json);
@@ -187,7 +187,7 @@ void main() {
       expect(pois, hasLength(4));
       expect(svc.lastLoadFailed, isFalse);
       expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
-      expect(hits.first, 'overpass.openstreetmap.fr');
+      expect(hits.first, 'overpass-api.de');
     });
 
     test('all mirrors down: empty list but flagged as a failure', () async {

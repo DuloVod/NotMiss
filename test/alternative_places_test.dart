@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -138,23 +137,7 @@ void main() {
       expect(pois, hasLength(3));
       expect(s.usedAlternative, isTrue);
       expect(s.lastLoadFailed, isFalse);
-      expect(s.shouldReload(_lat, _lng), isTrue, reason: 'Overpass is asked again soon');
-    });
-
-    test('a slow Overpass: Wikipedia is started after the delay and wins', () async {
-      final s = service(delay: const Duration(milliseconds: 100), timeout: const Duration(seconds: 3));
-      final watch = Stopwatch()..start();
-      final pois = await http.runWithClient(
-        () => s.loadPois(_lat, _lng),
-        () => MockClient((r) async {
-          if (_isWiki(r)) return _json(_geo(_lviv));
-          await Future<void>.delayed(const Duration(seconds: 2));
-          return _json(jsonEncode({'elements': [_osmNode(1, 'Памʼятник')]}));
-        }),
-      );
-      expect(pois, hasLength(3));
-      expect(s.usedAlternative, isTrue);
-      expect(watch.elapsed, lessThan(const Duration(seconds: 1)), reason: 'did not wait for the slow server');
+      expect(s.needsUpgrade, isTrue, reason: 'OpenStreetMap is looked for again');
     });
 
     test('Overpass answering in time: Wikipedia is not even asked', () async {

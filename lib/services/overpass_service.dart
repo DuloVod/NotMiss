@@ -1,25 +1,48 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart' show debugPrint, kIsWeb, visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import '../models/poi.dart';
 import 'alternative_places_service.dart';
+import 'photon_places_source.dart';
+import 'places_source.dart';
+import 'wikidata_places_source.dart';
 
-/// Loads POIs from the Overpass API (OpenStreetMap) and caches them locally.
+/// A list of places and where it came from.
+class PlacesUpdate {
+  final List<Poi> pois;
+
+  /// 0 = OpenStreetMap's Overpass; 1, 2… = the other sources in their order of priority.
+  final int tier;
+  final double lat;
+  final double lng;
+
+  /// Within this distance of ([lat], [lng]) the list is complete for its source: there, a list
+  /// from a better source replaces what a lower one had found.
+  final double radiusM;
+
+  const PlacesUpdate({required this.pois, required this.tier, required this.lat, required this.lng, required this.radiusM});
+}
+
+/// Finds the places around the walker and keeps them locally.
 ///
-/// Features:
-///   - Searches within 500m radius (configurable).
-///   - Extracts Wikidata IDs and full OSM tags for downstream research.
-///   - Two-tier cache: in-memory + disk (JSON file via path_provider). The disk keeps the last
-///     [maxAreas] areas the user walked in, so places are there without internet: an area
-///     younger than [freshFor] is used as it is, an older one (up to [keepFor]) is shown when the
-///     network fails — buildings stand for years, an old list beats an empty map.
-///   - Dynamic reload: re-fetches when user moves 250m from last query center.
-///   - Rate limiting with exponential backoff on errors.
-///   - Graceful fallback to cache on network failure.
+/// Sources, best first — OpenStreetMap always comes first:
+///   0. Overpass (OpenStreetMap), several mirrors raced against each other;
+///   1. Photon (the same OpenStreetMap data, komoot's servers);
+///   2. Wikidata's map search;
+///   3. Wikipedia's "articles near here".
+/// Each next source is asked only when the ones before it are slow ([alternativeDelay],
+/// [alternativeStep]) or have failed; the first list with places is shown at once. When a better
+/// source answers later — the slow Overpass of that same search, or a later retry
+/// ([shouldReload] turns true every [upgradeGap], doubling up to [maxUpgradeGap]) — its list
+/// replaces the lower one and is announced on [upgrades].
+///
+/// When nothing answers, the disk keeps the last [maxAreas] areas the user walked in: an area
+/// younger than [freshFor] is used as it is, an older one (up to [keepFor]) is shown when the
+/// network fails — buildings stand for years, an old list beats an empty map.
 class OverpassService {
   /// Radius around the user's position to search for POIs (metres).
   static const double searchRadiusM = 1000.0;
@@ -27,13 +50,15 @@ class OverpassService {
   /// Trigger radius for OSM POIs (metres).
   static const double defaultTriggerRadiusM = 40.0;
 
-  /// Overpass API endpoints (fallback sequence, fastest and most reliable first).
+  /// Overpass API endpoints, raced in this order. overpass.openstreetmap.fr is not here: it now
+  /// serves white-listed users only and answers everyone else with 403.
   static const List<String> _endpoints = [
-    'https://overpass.openstreetmap.fr/api/interpreter', // OpenStreetMap France (fastest, ~300ms)
-    'https://z.overpass-api.de/api/interpreter',          // FOSSGIS mirror Z
     'https://overpass-api.de/api/interpreter',            // FOSSGIS main instance
+    'https://z.overpass-api.de/api/interpreter',          // FOSSGIS mirror Z
     'https://lz4.overpass-api.de/api/interpreter',        // FOSSGIS mirror LZ4
-    'https://overpass.kumi.systems/api/interpreter',      // Kumi Systems mirror
+    'https://overpass.kumi.systems/api/interpreter',      // Kumi Systems
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter', // VK Maps
+    'https://overpass.private.coffee/api/interpreter',    // private.coffee
   ];
 
   /// Last successfully used endpoint to avoid retrying slower servers.
@@ -64,24 +89,56 @@ class OverpassService {
     this.requestTimeout = const Duration(seconds: 28),
     Future<String> Function()? cacheDirectory,
     DateTime Function()? now,
-    AlternativePlacesService? alternative,
-    this.alternativeDelay = const Duration(seconds: 5),
+    List<PlacesSource>? alternatives,
+    this.alternativeDelay = const Duration(seconds: 3),
+    this.alternativeStep = const Duration(seconds: 2),
+    this.upgradeGap = const Duration(seconds: 30),
+    this.maxUpgradeGap = const Duration(minutes: 4),
     this.alternativeLanguages,
   })  : _cacheDirectory = cacheDirectory,
         _now = now ?? DateTime.now,
-        _alternative = alternative ?? AlternativePlacesService();
+        _alternatives = alternatives ?? [PhotonPlacesSource(), WikidataPlacesSource(), AlternativePlacesService()];
 
-  final AlternativePlacesService _alternative;
+  /// The sources after Overpass, best first.
+  final List<PlacesSource> _alternatives;
 
-  /// If Overpass has not answered after this long, the Wikipedia search is started beside it
-  /// (at once when every Overpass mirror has failed). Whichever brings places first is used.
+  /// If Overpass has not brought places after this long, the first other source is asked beside
+  /// it (at once when every Overpass mirror has failed or found nothing).
   final Duration alternativeDelay;
+
+  /// Each further source starts this much later still (or at once when all before it failed).
+  final Duration alternativeStep;
+
+  /// After places came from a lower source, a better one is asked again after this long,
+  /// then twice as long after each failure, up to [maxUpgradeGap].
+  final Duration upgradeGap;
+  final Duration maxUpgradeGap;
 
   /// The user's language first, read when a search starts (the user may switch it).
   final List<String> Function()? alternativeLanguages;
 
-  /// True when the last [loadPois] got its places from the Wikipedia search, not Overpass.
-  bool usedAlternative = false;
+  /// Lists that a better source brought after a lower one had already been shown.
+  Stream<PlacesUpdate> get upgrades => _upgrades.stream;
+  final _upgrades = StreamController<PlacesUpdate>.broadcast();
+
+  /// The list [loadPois] last returned and where it came from (null before the first one).
+  PlacesUpdate? lastUpdate;
+
+  /// Source of the places in use (see [PlacesUpdate.tier]).
+  int get currentTier => _tier;
+  int _tier = 0;
+
+  /// Name of the source the places in use came from.
+  String get currentSource => _tier == 0 ? 'overpass' : _alternatives[_tier - 1].name;
+
+  /// True when the places in use came from another source than Overpass.
+  bool get usedAlternative => _cachedPois != null && _tier > 0;
+
+  /// The places in use are not the best there could be: a quick search, a lower source, or an
+  /// old saved list. A better search is due at [_nextUpgradeAt].
+  bool get needsUpgrade => _cachedPois != null && (_partial || _tier > 0 || servedFromOldCache);
+  DateTime? _nextUpgradeAt;
+  int _upgradeFailures = 0;
 
   final Future<String> Function()? _cacheDirectory;
   final DateTime Function() _now;
@@ -98,7 +155,7 @@ class OverpassService {
   /// True when the last [loadPois] answered from an old saved list because the network failed.
   bool servedFromOldCache = false;
 
-  /// The cached list comes from the quick, reduced search: the full one follows soon.
+  /// The cached list comes from Overpass's quick, reduced search: the full one follows soon.
   bool _partial = false;
 
   /// Radius of the quick search (metres).
@@ -116,21 +173,21 @@ class OverpassService {
   DateTime? _lastRequestTime;
   int _consecutiveErrors = 0;
 
-  /// Whether we need to reload POIs because user moved far enough.
+  /// Disk writes one after another: a late, better list must not be overwritten by an earlier one.
+  Future<void> _diskQueue = Future.value();
+
+  /// Whether to search again: the user moved far enough, or a better list is due.
   bool shouldReload(double lat, double lng) {
     if (_cachedPois == null) return true;
-    if (_partial) return true; // the rate limit spaces the full search out
-    if (_cacheCenterLat == null || _cacheCenterLng == null) return true;
-    final dist = Geolocator.distanceBetween(
-      lat, lng, _cacheCenterLat!, _cacheCenterLng!,
-    );
-    return dist > _cacheValidRadiusM;
+    if (_isFarFromCache(lat, lng)) return true;
+    if (needsUpgrade) return !_now().isBefore(_nextUpgradeAt ?? _now());
+    return false;
   }
 
   /// Load POIs near [lat], [lng].
   ///
   /// Returns cached POIs if available and user hasn't moved too far.
-  /// If [force] is true, ignores local caches and queries Overpass directly.
+  /// If [force] is true, ignores local caches and queries the network directly.
   Future<List<Poi>> loadPois(double lat, double lng, {bool force = false}) async {
     // 1. Check in-memory cache
     if (!force && _cachedPois != null && !shouldReload(lat, lng)) {
@@ -140,20 +197,23 @@ class OverpassService {
       return _cachedPois!;
     }
 
+    // The places here are already shown: this is a search for better ones.
+    final sameArea = !force && _cachedPois != null && !_isFarFromCache(lat, lng);
+
     // 2. Check disk cache (valid only for the place it was fetched for)
     List<_Area>? areas;
     _Area? fallback; // old or distant-ish list: shown only if the network fails
-    if (!force) {
+    if (!force && !sameArea) {
       areas = await _readAreas();
       final near = _nearest(areas, lat, lng, _cacheValidRadiusM);
       if (near != null && _now().difference(near.savedAt) <= freshFor) {
-        _cachedPois = near.pois;
-        _cacheCenterLat = near.lat;
-        _cacheCenterLng = near.lng;
-        _partial = near.partial; // a saved quick search: the full one is still due
+        _use(near.pois, tier: _tierOf(near.source), partial: near.partial, lat: near.lat, lng: near.lng,
+            radiusM: near.radiusM, old: false);
+        _upgradeFailures = 0;
+        // A quick search or a lower source's list: shown at once, the better search follows now.
+        _nextUpgradeAt = needsUpgrade ? _now() : null;
         lastLoadFailed = false;
-        servedFromOldCache = false;
-        debugPrint('[OverpassService] Using disk cache: ${near.pois.length} POIs');
+        debugPrint('[OverpassService] Using disk cache: ${near.pois.length} POIs ($currentSource)');
         return near.pois;
       }
       // Never a list from another place (further than 1.5 km), whatever its age.
@@ -162,7 +222,7 @@ class OverpassService {
 
     // 3. Rate limiting check
     if (_lastRequestTime != null) {
-      final elapsed = DateTime.now().difference(_lastRequestTime!);
+      final elapsed = _now().difference(_lastRequestTime!);
       // Exponential backoff on consecutive errors
       final backoff = _consecutiveErrors > 0
           ? Duration(seconds: (3 * (1 << _consecutiveErrors.clamp(0, 4))).clamp(3, _maxBackoffSeconds))
@@ -178,44 +238,43 @@ class OverpassService {
       }
     }
 
-    // 4. Fetch from Overpass
+    // 4. Ask the sources, best first. A search for better places asks only better sources (and
+    // Overpass again for the full list after its quick one, or to refresh an old saved list).
+    final maxTier = !sameArea
+        ? _alternatives.length
+        : (servedFromOldCache || (_tier == 0 && _partial) ? _tier : _tier - 1);
+    // First search in an area: the quick one, so the walker has points within seconds even when
+    // the servers are slow. The full search follows (see [shouldReload]).
+    final quick = !sameArea;
     try {
-      _lastRequestTime = DateTime.now();
-      // First search in an area: the quick one, so the walker has points within seconds even when
-      // the servers are slow. The full search follows (see [shouldReload]).
-      final quickFirst = _cachedPois == null || _isFarFromCache(lat, lng);
-      List<Poi> pois;
-      var partial = false;
-      var viaAlternative = false;
-      if (quickFirst) {
-        (pois, viaAlternative) = await _fetchWithBackup(lat, lng, quick: true);
-        partial = true;
-      } else {
-        try {
-          (pois, viaAlternative) = await _fetchWithBackup(lat, lng);
-        } catch (e) {
-          debugPrint('[OverpassService] Full search failed, trying the quick one: $e');
-          (pois, viaAlternative) = await _fetchWithBackup(lat, lng, quick: true);
-          partial = true;
-        }
-      }
-      usedAlternative = viaAlternative;
-      if (viaAlternative) partial = true; // Overpass is asked again as soon as it may be
-      _partial = partial;
-      _cachedPois = pois;
-      _cacheCenterLat = lat;
-      _cacheCenterLng = lng;
+      _lastRequestTime = _now();
+      final found = await _cascade(lat, lng, quick: quick, maxTier: maxTier);
       _consecutiveErrors = 0;
+      if (sameArea && found.pois.isEmpty) throw StateError('nothing better found');
+      // An older list of OpenStreetMap places beats a fresh one from a lower source.
+      if (fallback != null && _tierOf(fallback.source) < found.tier) {
+        debugPrint('[OverpassService] Saved list from a better source wins over ${_nameOf(found.tier)}');
+        return _offline(fallback);
+      }
+      _use(found.pois, tier: found.tier, partial: found.tier == 0 && quick, lat: lat, lng: lng,
+          radiusM: found.radiusM, old: false);
+      _upgradeFailures = 0;
+      _scheduleUpgrade();
       lastLoadFailed = false;
-      servedFromOldCache = false;
-      await _saveToDisk(pois, lat, lng, partial: partial);
-      debugPrint('[OverpassService] Fetched from Overpass: ${pois.length} POIs'
-          '${partial ? ' (quick search, full one follows)' : ''}');
-      return pois;
+      await _save(found.pois, lat, lng, tier: found.tier, partial: _partial, radiusM: found.radiusM);
+      debugPrint('[OverpassService] ${found.pois.length} POIs from ${_nameOf(found.tier)}'
+          '${_partial ? ' (quick search, full one follows)' : ''}');
+      return found.pois;
     } catch (e) {
-      _consecutiveErrors++;
-      debugPrint('[OverpassService] Overpass fetch failed '
-          '(error #$_consecutiveErrors): $e');
+      if (!sameArea) _consecutiveErrors++;
+      debugPrint('[OverpassService] Search failed (error #$_consecutiveErrors): $e');
+      if (sameArea) {
+        // Nothing better for now: the places stay, the next try waits longer.
+        _upgradeFailures++;
+        _scheduleUpgrade();
+        lastLoadFailed = false;
+        return _cachedPois!;
+      }
       // Fall back to any existing cache
       if (_cachedPois != null) return _cachedPois!;
       // Even after "refresh" (force) the saved list is better than an empty map.
@@ -226,17 +285,65 @@ class OverpassService {
     }
   }
 
-  /// Answers from a saved list while the network is out; asks again soon ([shouldReload]).
+  /// Makes [pois] the places in use.
+  void _use(List<Poi> pois,
+      {required int tier, required bool partial, required double lat, required double lng, required double radiusM, required bool old}) {
+    _cachedPois = pois;
+    _tier = tier;
+    _partial = tier == 0 && partial;
+    _cacheCenterLat = lat;
+    _cacheCenterLng = lng;
+    servedFromOldCache = old;
+    lastUpdate = PlacesUpdate(pois: pois, tier: tier, lat: lat, lng: lng, radiusM: radiusM);
+  }
+
+  /// When to look for better places: the full search right after the quick one; a better source
+  /// after [upgradeGap], doubling with each failure up to [maxUpgradeGap].
+  void _scheduleUpgrade() {
+    if (!needsUpgrade) {
+      _nextUpgradeAt = null;
+      return;
+    }
+    if (_partial && !servedFromOldCache && _upgradeFailures == 0) {
+      _nextUpgradeAt = _now(); // the rate limit spaces it out
+      return;
+    }
+    final gap = upgradeGap * (1 << _upgradeFailures.clamp(0, 8));
+    _nextUpgradeAt = _now().add(gap > maxUpgradeGap ? maxUpgradeGap : gap);
+  }
+
+  /// Answers from a saved list while the network is out; asks again later ([shouldReload]).
   List<Poi> _offline(_Area area) {
     debugPrint('[OverpassService] Network unavailable: showing ${area.pois.length} saved places '
         '(${_now().difference(area.savedAt).inHours} h old)');
-    _cachedPois = area.pois;
-    _cacheCenterLat = area.lat;
-    _cacheCenterLng = area.lng;
-    _partial = true; // try the network again as soon as the rate limit allows
+    _use(area.pois, tier: _tierOf(area.source), partial: area.partial, lat: area.lat, lng: area.lng,
+        radiusM: area.radiusM, old: true);
+    _upgradeFailures = 0;
+    _scheduleUpgrade();
     lastLoadFailed = false;
-    servedFromOldCache = true;
     return area.pois;
+  }
+
+  /// A better source answered after a lower one's list was already in use: take it, save it and
+  /// tell the listeners — if it is still about the same place.
+  void _lateAnswer(SourceResult r, int tier, double lat, double lng, bool quick) {
+    if (_cachedPois == null || _isFarFromCache(lat, lng)) return;
+    if (tier > _tier || (tier == _tier && !servedFromOldCache)) return;
+    debugPrint('[OverpassService] ${_nameOf(tier)} answered late: ${r.pois.length} places replace the list');
+    _use(r.pois, tier: tier, partial: tier == 0 && quick, lat: lat, lng: lng, radiusM: r.radiusM, old: false);
+    _upgradeFailures = 0;
+    _scheduleUpgrade();
+    unawaited(_save(r.pois, lat, lng, tier: tier, partial: _partial, radiusM: r.radiusM));
+    _upgrades.add(lastUpdate!);
+  }
+
+  String _nameOf(int tier) => tier == 0 ? 'overpass' : _alternatives[tier - 1].name;
+
+  /// The tier of a saved list's source in today's order; unknown sources rank last.
+  int _tierOf(String source) {
+    if (source == 'overpass') return 0;
+    final i = _alternatives.indexWhere((a) => a.name == source);
+    return i == -1 ? _alternatives.length : i + 1;
   }
 
   static _Area? _nearest(List<_Area> areas, double lat, double lng, double maxM) {
@@ -252,55 +359,86 @@ class OverpassService {
     return best;
   }
 
-  /// Build and execute the Overpass QL query with fallback support.
   bool _isFarFromCache(double lat, double lng) {
     if (_cacheCenterLat == null || _cacheCenterLng == null) return true;
     return Geolocator.distanceBetween(lat, lng, _cacheCenterLat!, _cacheCenterLng!) > _cacheValidRadiusM;
   }
 
-  /// Overpass with the Wikipedia search beside it: started when Overpass is slow
-  /// ([alternativeDelay]) or has failed. The first to bring places wins; fails only when both do.
-  Future<(List<Poi>, bool)> _fetchWithBackup(double lat, double lng, {bool quick = false}) {
-    final done = Completer<(List<Poi>, bool)>();
-    var mainDone = false, altDone = false, altStarted = false;
-    Object? mainError;
-    Timer? timer;
+  /// Asks the sources up to [maxTier], best first: Overpass at once, each next one when the ones
+  /// before it are slow or have all failed / found nothing. Completes with the first list that has
+  /// places; a better source answering after that goes to [_lateAnswer]. An empty answer from
+  /// Overpass means "nothing here" if no other source finds anything; when every source fails, so
+  /// does this.
+  Future<_Found> _cascade(double lat, double lng, {required bool quick, required int maxTier}) {
+    final last = maxTier < _alternatives.length ? maxTier : _alternatives.length;
+    final langs = alternativeLanguages?.call() ?? const ['uk', 'en'];
+    final done = Completer<_Found>();
+    final started = List<bool>.filled(last + 1, false);
+    final finished = List<bool>.filled(last + 1, false);
+    final timers = <Timer>[];
+    var best = last + 1; // tier of the list in use
+    Object? error;
+    _Found? emptyHere; // Overpass answered: nothing here
 
-    void maybeFail() {
-      if (mainDone && altDone && !done.isCompleted) done.completeError(mainError ?? StateError('no places'));
-    }
+    Future<SourceResult> ask(int t) => t == 0
+        ? _fetchFromOverpass(lat, lng, quick: quick)
+            .then((p) => SourceResult(p, quick ? quickRadiusM : searchRadiusM))
+        : _alternatives[t - 1].search(lat, lng, languages: langs);
 
-    void startAlt() {
-      if (altStarted || done.isCompleted) return;
-      altStarted = true;
-      debugPrint('[OverpassService] Overpass is slow or down: asking Wikipedia for places');
-      _alternative.fetch(lat, lng, languages: alternativeLanguages?.call()).then((pois) {
-        altDone = true;
-        if (pois.isNotEmpty && !done.isCompleted) {
-          done.complete((pois, true));
-        } else {
-          maybeFail();
-        }
-      }, onError: (Object _) {
-        altDone = true;
-        maybeFail();
-      });
-    }
-
-    _fetchFromOverpass(lat, lng, quick: quick).then((pois) {
-      mainDone = true;
-      if (!done.isCompleted) done.complete((pois, false));
-    }, onError: (Object e) {
-      mainDone = true;
-      mainError = e;
-      if (!altStarted) {
-        startAlt();
+    void finishIfAllFailed() {
+      if (done.isCompleted || finished.contains(false)) return;
+      if (emptyHere != null) {
+        done.complete(emptyHere!);
       } else {
-        maybeFail();
+        done.completeError(error ?? StateError('no places'));
+      }
+    }
+
+    late final void Function(int) start;
+
+    void startNextIfAllBeforeFailed() {
+      final next = started.indexOf(false);
+      if (next != -1 && !finished.sublist(0, next).contains(false)) start(next);
+    }
+
+    start = (int t) {
+      if (done.isCompleted || started[t]) return;
+      started[t] = true;
+      if (t > 0) debugPrint('[OverpassService] Asking ${_nameOf(t)} for places');
+      ask(t).then((r) {
+        finished[t] = true;
+        if (r.pois.isNotEmpty) {
+          if (!done.isCompleted) {
+            best = t;
+            done.complete(_Found(r.pois, t, r.radiusM));
+          } else if (t < best) {
+            best = t;
+            _lateAnswer(r, t, lat, lng, quick);
+          }
+          return;
+        }
+        if (t == 0) emptyHere = _Found(const [], 0, r.radiusM);
+        startNextIfAllBeforeFailed();
+        finishIfAllFailed();
+      }, onError: (Object e) {
+        finished[t] = true;
+        error ??= e;
+        debugPrint('[OverpassService] ${_nameOf(t)} failed: $e');
+        startNextIfAllBeforeFailed();
+        finishIfAllFailed();
+      });
+    };
+
+    start(0);
+    for (var t = 1; t <= last; t++) {
+      final tier = t;
+      timers.add(Timer(alternativeDelay + alternativeStep * (t - 1), () => start(tier)));
+    }
+    return done.future.whenComplete(() {
+      for (final x in timers) {
+        x.cancel();
       }
     });
-    timer = Timer(alternativeDelay, startAlt);
-    return done.future.whenComplete(() => timer?.cancel());
   }
 
   Future<List<Poi>> _fetchFromOverpass(double lat, double lng, {bool quick = false}) async {
@@ -457,7 +595,6 @@ out bb;
 
   /// A big park or a long building: the walker reaches it long before its centre, so the trigger
   /// radius grows with the object's size (within limits).
-  @visibleForTesting
   static double triggerRadiusFor(double? halfDiagonalM, Map<String, String> tags) {
     if (halfDiagonalM == null) return defaultTriggerRadiusM;
     final cap = tags.containsKey('highway') ? 120.0 : maxTriggerRadiusM;
@@ -468,7 +605,6 @@ out bb;
 
   /// One object can be mapped several times (a node and a way, nine segments of one street).
   /// Keeps the best-described entry per name within a distance.
-  @visibleForTesting
   static List<Poi> dedupeByName(List<Poi> pois) {
     int score(Poi p) {
       final t = p.osmTags ?? const {};
@@ -552,7 +688,7 @@ out bb;
       final wikidataId = tags['wikidata'];
 
       // Build a short description from available tags
-      final description = _buildDescription(tags);
+      final description = describe(tags);
 
       pois.add(Poi(
         id: id,
@@ -579,7 +715,7 @@ out bb;
   }
 
   /// Build a human-readable description from OSM tags.
-  String _buildDescription(Map<String, String> tags) {
+  static String describe(Map<String, String> tags) {
     final parts = <String>[];
 
     final tourism = tags['tourism'];
@@ -607,15 +743,31 @@ out bb;
     return '$dir/$_cacheFileName';
   }
 
-  Future<void> _saveToDisk(List<Poi> pois, double lat, double lng, {bool partial = false}) async {
+  Future<void> _save(List<Poi> pois, double lat, double lng,
+      {required int tier, required bool partial, required double radiusM}) {
+    final next = _diskQueue.then((_) => _saveToDisk(pois, lat, lng, tier: tier, partial: partial, radiusM: radiusM));
+    _diskQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _saveToDisk(List<Poi> pois, double lat, double lng,
+      {required int tier, required bool partial, required double radiusM}) async {
     if (kIsWeb || pois.isEmpty) return;
     try {
       final areas = await _readAreas();
       final same = _nearest(areas, lat, lng, _cacheValidRadiusM);
-      // A quick (reduced) search must not replace a fuller list of the same place.
-      if (partial && same != null && !same.partial && same.pois.length > pois.length) return;
+      if (same != null) {
+        final sameTier = _tierOf(same.source);
+        // A lower source never replaces a better one's list of the same place…
+        if (sameTier < tier) return;
+        // …nor a quick (reduced) search a fuller list.
+        if (partial && sameTier == tier && !same.partial && same.pois.length > pois.length) return;
+      }
       areas.removeWhere((a) => identical(a, same));
-      areas.insert(0, _Area(lat: lat, lng: lng, savedAt: _now(), partial: partial, pois: pois));
+      areas.insert(
+          0,
+          _Area(
+              lat: lat, lng: lng, savedAt: _now(), partial: partial, source: _nameOf(tier), radiusM: radiusM, pois: pois));
       if (areas.length > maxAreas) areas.removeRange(maxAreas, areas.length);
       final data = {
         'version': 2,
@@ -664,23 +816,49 @@ out bb;
     _lastRequestTime = null;
     _consecutiveErrors = 0;
     _partial = false;
+    _tier = 0;
+    servedFromOldCache = false;
+    _nextUpgradeAt = null;
+    _upgradeFailures = 0;
+    lastUpdate = null;
   }
 }
 
-/// One saved search: where, when, and the places found.
+/// The list a search settled on.
+class _Found {
+  final List<Poi> pois;
+  final int tier;
+  final double radiusM;
+  const _Found(this.pois, this.tier, this.radiusM);
+}
+
+/// One saved search: where, when, from which source, and the places found.
 class _Area {
   final double lat;
   final double lng;
   final DateTime savedAt;
   final bool partial;
+
+  /// "overpass", "photon", "wikidata", "wikipedia".
+  final String source;
+  final double radiusM;
   final List<Poi> pois;
-  const _Area({required this.lat, required this.lng, required this.savedAt, required this.partial, required this.pois});
+  const _Area(
+      {required this.lat,
+      required this.lng,
+      required this.savedAt,
+      required this.partial,
+      required this.source,
+      required this.radiusM,
+      required this.pois});
 
   Map<String, dynamic> toJson() => {
         'center_lat': lat,
         'center_lng': lng,
         'timestamp': savedAt.toIso8601String(),
         'partial': partial,
+        'source': source,
+        'radius_m': radiusM,
         'pois': [
           for (final p in pois)
             <String, dynamic>{
@@ -726,11 +904,18 @@ class _Area {
         ));
       } catch (_) {} // skip a broken place, keep the rest
     }
+    final partial = j['partial'] as bool? ?? false;
+    // Saved by 1.1.7 and earlier: no source written, but Wikipedia's places say where they are from.
+    final source = j['source'] as String? ??
+        (pois.isNotEmpty && pois.every((p) => p.confidence == 'wikipedia') ? 'wikipedia' : 'overpass');
     return _Area(
       lat: (j['center_lat'] as num).toDouble(),
       lng: (j['center_lng'] as num).toDouble(),
       savedAt: DateTime.tryParse(j['timestamp'] as String? ?? '') ?? fallbackTime,
-      partial: j['partial'] as bool? ?? false,
+      partial: source == 'overpass' && partial,
+      source: source,
+      radiusM: (j['radius_m'] as num?)?.toDouble() ??
+          (partial ? OverpassService.quickRadiusM : OverpassService.searchRadiusM),
       pois: pois,
     );
   }

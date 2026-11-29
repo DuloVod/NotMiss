@@ -69,6 +69,8 @@ void main() {
     final places = await offline(s, _lat, _lng);
     expect(places, hasLength(4));
     expect(s.servedFromOldCache, isTrue);
+    expect(s.shouldReload(_lat, _lng), isFalse, reason: 'not at once: the servers get a pause');
+    clock = clock.add(const Duration(seconds: 30));
     expect(s.shouldReload(_lat, _lng), isTrue, reason: 'asks the network again when it can');
   });
 
