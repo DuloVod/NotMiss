@@ -2211,7 +2211,8 @@ class _PoiDetailsSheetState extends State<_PoiDetailsSheet> {
         final isThis = c.activePoi?.id == widget.poi.id;
         final isPlayingThisPoi = c.isPlaying && isThis;
         final isAudioActiveThisPoi = c.isAudioActive && isThis;
-        final preparingThis = c.isProcessing && isThis;
+        // The controller stays "processing" while the story plays: once audio runs, it is Pause/Resume.
+        final preparingThis = c.isProcessing && isThis && !isAudioActiveThisPoi;
         final silent = c.isSilentPoi(widget.poi.id);
 
         final isProcessing = _isRequesting ||
