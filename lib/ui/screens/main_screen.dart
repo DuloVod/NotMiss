@@ -281,15 +281,21 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                         child: _mapButtons(),
                       ),
                     ),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxHeight: MediaQuery.of(context).size.height * 0.74,
-                      ),
-                      child: AnimatedSize(
-                        duration: const Duration(milliseconds: 220),
-                        curve: Curves.easeOutCubic,
-                        alignment: Alignment.bottomCenter,
-                        child: _bottomCard(),
+                    // A phone-wide card, centred on an iPad (the map stays full width).
+                    Center(
+                      child: SizedBox(
+                        width: math.min(MediaQuery.of(context).size.width, readableMaxWidth),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: MediaQuery.of(context).size.height * 0.74,
+                          ),
+                          child: AnimatedSize(
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            alignment: Alignment.bottomCenter,
+                            child: _bottomCard(),
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -299,9 +305,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
           ] else
             // ── Start screen / "walk finished" (covers the map) ─────────────────────
             Positioned.fill(
-              child: _c.status == WalkStatus.stopped
-                  ? _walkFinishedView()
-                  : _startView(),
+              child: ReadableWidth(
+                color: NmColors.background,
+                child: _c.status == WalkStatus.stopped
+                    ? _walkFinishedView()
+                    : _startView(),
+              ),
             ),
         ],
       ),
@@ -1246,7 +1255,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     final status = _c.guideStatus;
     final denied = status != null && status.hasAction;
     final height = MediaQuery.of(context).size.height;
-    final heroHeight = math.min(500.0, height * 0.56);
+    // Follows the picture's own proportions (1170×1500), so a wider column (iPad) shows it whole.
+    final contentWidth = math.min(MediaQuery.of(context).size.width, readableMaxWidth);
+    final heroHeight = math.min(contentWidth * 1.24, height * 0.56);
 
     return ColoredBox(
       color: NmColors.background,
@@ -1402,7 +1413,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     final heard = _c.walkListenedPlaces;
     final n = heard.length;
     final height = MediaQuery.of(context).size.height;
-    final heroHeight = math.min(330.0, height * 0.36);
+    // The picture is 1170×990: on a phone this is the former 330 pt, on an iPad it grows with the column.
+    final contentWidth = math.min(MediaQuery.of(context).size.width, readableMaxWidth);
+    final heroHeight = math.min(contentWidth * 0.82, height * 0.36);
     const rowHeight = 44.0;
     const visibleRows = 5;
     final more = n - visibleRows;
@@ -1907,9 +1920,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   void _showPoiDetails(BuildContext context, Poi poi) {
     widget.controller.trackUi('details_opened', poi);
     Navigator.of(context).push(MaterialPageRoute(
-      builder: (context) => _PoiDetailsSheet(
-        controller: widget.controller,
-        poi: poi,
+      builder: (context) => ReadableWidth(
+        color: NmColors.background,
+        child: _PoiDetailsSheet(
+          controller: widget.controller,
+          poi: poi,
+        ),
       ),
     ));
   }
@@ -2581,9 +2597,12 @@ String _photoCaption(PlacePhoto p) {
 void _showAiChatModal(
     BuildContext context, WalkController controller, Poi poi) {
   Navigator.of(context).push(MaterialPageRoute(
-    builder: (context) => _AiChatSheet(
-      controller: controller,
-      poi: poi,
+    builder: (context) => ReadableWidth(
+      color: NmColors.background,
+      child: _AiChatSheet(
+        controller: controller,
+        poi: poi,
+      ),
     ),
   ));
 }

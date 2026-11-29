@@ -45,9 +45,9 @@ class PhotonPlacesSource implements PlacesSource {
 
   @override
   Future<SourceResult> search(double lat, double lng, {required List<String> languages}) async {
-    // Photon knows only a few languages; "default" gives the local name, as OSM's `name` does.
-    final first = languages.isEmpty ? '' : languages.first;
-    final lang = const {'en', 'de', 'fr'}.contains(first) ? first : 'default';
+    // Always the local name, as OSM's `name` (and Overpass) gives it: the research looks the place
+    // up by that name, and a translated one ("Lviv National Museum") is not found in local sources.
+    const lang = 'default';
     final answers = await Future.wait([
       for (final g in groups)
         _ask(lat, lng, g, lang).then<(List<Poi>, bool)?>((v) => v, onError: (Object e) {

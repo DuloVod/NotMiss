@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:notmiss/l10n/app_lang.dart';
 import 'package:notmiss/models/destination.dart';
+import 'package:notmiss/models/enriched_poi.dart';
 import 'package:notmiss/models/poi.dart';
 import 'package:notmiss/services/ai_service.dart';
 import 'package:notmiss/services/alternative_places_service.dart';
@@ -413,7 +414,7 @@ void main() {
         expect(u.queryParameters['lat'], '$_lat');
         expect(u.queryParameters['lon'], '$_lng');
         expect(u.queryParameters['radius'], '1.0');
-        expect(u.queryParameters['lang'], 'default', reason: 'Photon has no Ukrainian: local names');
+        expect(u.queryParameters['lang'], 'default', reason: 'local names, as OpenStreetMap gives them');
       }
       expect(net.requests.expand((u) => u.queryParametersAll['osm_tag']!), containsAll(['historic', 'amenity:fountain']));
       expect(r.pois, hasLength(3), reason: 'the same objects from several groups are kept once');
@@ -421,7 +422,8 @@ void main() {
 
       final en = _Net(photon: _answer(_photonPlaces));
       await http.runWithClient(() => PhotonPlacesSource().search(_lat, _lng, languages: ['en']), () => en.client);
-      expect(en.requests.first.queryParameters['lang'], 'en');
+      expect(en.requests.first.queryParameters['lang'], 'default',
+          reason: 'local names in English too: the research finds places by them');
     });
 
     test('a group cut at the limit covers only as far as its farthest place; a failed group, nothing', () async {
@@ -500,6 +502,53 @@ void main() {
       expect(AlternativePlacesService.isPlace('Битва за Київ', ''), isFalse);
       expect(AlternativePlacesService.isPlace('Історичний музей', ''), isTrue);
       expect(AlternativePlacesService.isPlace('Бійниці замку', ''), isTrue);
+    });
+  });
+
+  group('a place first seen through Photon, then through Overpass', () {
+    ResearchService research(PoiCacheService cache) => ResearchService(
+          categoryService: PoiCategoryService(),
+          cacheService: cache,
+          queue: ResearchQueue(),
+          wikidataService: WikidataService(),
+          wikipediaService: WikipediaService(),
+          aiService: _Ai(),
+        );
+    const fromOverpass = Poi(
+        id: 'osm_relation_254623', name: 'Національний музей імені Андрея Шептицького', latitude: _lat,
+        longitude: _lng, triggerRadius: 40, shortDescription: '', facts: [], narrationText: '', sources: [],
+        confidence: 'osm', wikidataId: 'Q1352405',
+        osmTags: {'tourism': 'museum', 'name': 'Національний музей імені Андрея Шептицького', 'wikidata': 'Q1352405',
+            'wikipedia': 'uk:Національний музей у Львові'});
+
+    test('found nothing with Photon\'s bare record: researched again with Overpass\'s tags', () async {
+      final cache = PoiCacheService();
+      await cache.put(EnrichedPoi(
+        poiId: fromOverpass.id, name: 'Lviv National Museum', category: 'museum', latitude: _lat, longitude: _lng,
+        researchStatus: ResearchStatus.complete, osmTags: const {'tourism': 'museum', 'name': 'Lviv National Museum'},
+        narrationText: '${EnrichedPoi.noVerifiedInfoPhraseUk}.', lastResearchedAt: DateTime.now(),
+      ));
+      research(cache).processDiscoveredPois([fromOverpass], queueIf: (_) => false);
+      final e = cache.get(fromOverpass.id)!;
+      expect(e.wikidataId, 'Q1352405');
+      expect(e.osmTags['wikipedia'], 'uk:Національний музей у Львові');
+      expect(e.name, fromOverpass.name, reason: 'the local name to look up');
+      expect(e.researchStatus, ResearchStatus.notStarted);
+      expect(cache.needsResearch(fromOverpass.id), isTrue);
+    });
+
+    test('a place with a verified story keeps it, and only gains the tags', () async {
+      final cache = PoiCacheService();
+      await cache.put(EnrichedPoi(
+        poiId: fromOverpass.id, name: 'Львівський національний музей', category: 'museum', latitude: _lat,
+        longitude: _lng, researchStatus: ResearchStatus.complete, osmTags: const {'tourism': 'museum'},
+        narrationText: 'Музей заснував митрополит Андрей Шептицький у 1905 році.', lastResearchedAt: DateTime.now(),
+      ));
+      research(cache).processDiscoveredPois([fromOverpass], queueIf: (_) => false);
+      final e = cache.get(fromOverpass.id)!;
+      expect(e.researchStatus, ResearchStatus.complete);
+      expect(e.name, 'Львівський національний музей');
+      expect(e.wikidataId, 'Q1352405');
     });
   });
 

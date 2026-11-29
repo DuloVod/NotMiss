@@ -70,6 +70,8 @@ class PoiCacheService {
   bool needsResearch(String poiId) {
     final cached = _cache[poiId];
     if (cached == null) return true;
+    // Reset on purpose (new leads arrived): no cooldown.
+    if (cached.researchStatus == ResearchStatus.notStarted) return true;
     if (cached.hasFallbackContent) {
       // Re-research fallback POIs, but with a cooldown: offline / no-AI results are
       // always "fallback", and without it every GPS fix would restart the research.

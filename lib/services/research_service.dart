@@ -103,6 +103,22 @@ class ResearchService {
           priority: priority,
         );
         _cacheService.put(enriched);
+      } else if (_bringsNewLeads(enriched, poi)) {
+        // The same place came back with more to go on — OpenStreetMap's full record after a
+        // fallback (Photon) had only its kind and name: take the new tags and research it again,
+        // unless it already has a verified story.
+        final tags = {...enriched.osmTags, ...?poi.osmTags};
+        final redo = enriched.isSilent || enriched.hasFallbackContent || !enriched.isResearchComplete;
+        enriched = enriched.copyWith(
+          name: redo ? poi.name : null,
+          osmTags: tags,
+          wikidataId: poi.wikidataId ?? tags['wikidata'] ?? enriched.wikidataId,
+          category: _categoryService.categorize(tags),
+          researchStatus: redo && enriched.researchStatus != ResearchStatus.inProgress
+              ? ResearchStatus.notStarted
+              : null,
+        );
+        _cacheService.put(enriched);
       }
 
       // Enqueue if needs research
@@ -110,6 +126,16 @@ class ResearchService {
         _queue.enqueue(poi.id, enriched.priority);
       }
     }
+  }
+
+  /// Keys that lead research to sources (Wikidata item, Wikipedia article, local name).
+  static const _leadKeys = ['wikidata', 'wikipedia', 'wikipedia:uk', 'wikipedia:en', 'name:uk', 'name:en'];
+
+  /// [poi] knows something the stored record does not: a Wikidata item or an article to read.
+  static bool _bringsNewLeads(EnrichedPoi enriched, Poi poi) {
+    final tags = poi.osmTags ?? const {};
+    if (poi.wikidataId != null && enriched.wikidataId == null) return true;
+    return _leadKeys.any((k) => tags[k] != null && enriched.osmTags[k] == null);
   }
 
   /// Queues a place the walker is approaching, without pushing ahead of what is already queued.

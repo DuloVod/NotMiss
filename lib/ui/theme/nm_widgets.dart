@@ -542,3 +542,26 @@ String ukPlural(int n, String one, String few, String many) {
   if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
   return many;
 }
+
+
+/// Widest a column of text and buttons gets: on an iPad the content keeps a phone-like width.
+const double readableMaxWidth = 640;
+
+/// Centres [child] in [readableMaxWidth] on a wide screen (iPad), filling the sides with [color].
+/// On a phone it is the child itself. The height is passed on unchanged, so full-height pages
+/// still fill the screen.
+class ReadableWidth extends StatelessWidget {
+  final Widget child;
+  final Color? color;
+  final double maxWidth;
+
+  const ReadableWidth({super.key, required this.child, this.color, this.maxWidth = readableMaxWidth});
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+        if (!box.hasBoundedWidth || box.maxWidth <= maxWidth) return child;
+        final side = (box.maxWidth - maxWidth) / 2;
+        final padded = Padding(padding: EdgeInsets.symmetric(horizontal: side), child: child);
+        return color == null ? padded : ColoredBox(color: color!, child: padded);
+      });
+}
